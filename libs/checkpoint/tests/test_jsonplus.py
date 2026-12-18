@@ -9,11 +9,12 @@ import sys
 import tempfile
 import types
 import uuid
-from collections import deque
+from collections import deque, namedtuple
 from datetime import UTC, date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
 from ipaddress import IPv4Address
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import dataclasses_json
@@ -34,12 +35,17 @@ from langgraph.checkpoint.serde.event_hooks import (
     register_serde_event_listener,
 )
 from langgraph.checkpoint.serde.jsonplus import (
+    _MAX_ENCODER_CACHE_SIZE,
+    _MSGPACK_ENCODERS,
     EXT_CONSTRUCTOR_KW_ARGS,
     EXT_CONSTRUCTOR_POS_ARGS,
     EXT_CONSTRUCTOR_SINGLE_ARG,
     EXT_METHOD_SINGLE_ARG,
+    EXT_NUMPY_ARRAY,
+    EXT_PYDANTIC_V2,
     InvalidModuleError,
     JsonPlusSerializer,
+    _msgpack_default,
     _msgpack_enc,
     _msgpack_ext_hook_to_json,
     _warned_blocked_types,
@@ -1291,3 +1297,146 @@ def test_msgpack_failed_reconstruction_returns_payload(
     )
 
     assert serde.loads_typed(("msgpack", payload)) == expected
+
+
+def _ext_code(ext: object) -> int:
+    assert isinstance(ext, ormsgpack.Ext)
+    return ormsgpack.unpackb(ormsgpack.packb(ext), ext_hook=lambda c, _d: c)
+
+
+def test_msgpack_default_caches_dynamic_types_and_preserves_precedence() -> None:
+    """Dynamic types are cached after first encode and preserve original precedence."""
+
+    class SubUUID(uuid.UUID):
+        pass
+
+    class SubDateTime(datetime):
+        pass
+
+    @dataclasses.dataclass
+    class SendLike:
+        node: str
+        arg: dict[str, int]
+
+        def __hash__(self) -> int:
+            return hash((self.node, tuple(sorted(self.arg.items()))))
+
+    @dataclasses.dataclass
+    class ModelAndDataclass:
+        x: int
+
+        def model_dump(self) -> dict[str, int]:
+            return {"x": self.x}
+
+    NamedPoint = namedtuple("NamedPoint", ["x", "y"])
+
+    # Clean up temporary dynamic types after test to keep global cache tidy
+    dynamic_types = [
+        SubUUID,
+        SubDateTime,
+        SendLike,
+        ModelAndDataclass,
+        NamedPoint,
+    ]
+    for cls in dynamic_types:
+        _MSGPACK_ENCODERS.pop(cls, None)
+
+    try:
+        sub_uid = SubUUID(int=42)
+        ext_uid = _msgpack_default(sub_uid)
+        assert _ext_code(ext_uid) == EXT_CONSTRUCTOR_SINGLE_ARG
+        assert SubUUID in _MSGPACK_ENCODERS
+        assert ormsgpack.packb(_msgpack_default(sub_uid)) == ormsgpack.packb(ext_uid)
+
+        # SubDateTime must match datetime (EXT_METHOD_SINGLE_ARG), not date.
+        sub_dt = SubDateTime(2025, 1, 2, 3, 4, 5, tzinfo=UTC)
+        ext_dt = _msgpack_default(sub_dt)
+        assert _ext_code(ext_dt) == EXT_METHOD_SINGLE_ARG
+        assert SubDateTime in _MSGPACK_ENCODERS
+        assert ormsgpack.packb(_msgpack_default(sub_dt)) == ormsgpack.packb(ext_dt)
+
+        # SendProtocol must take precedence over dataclass.
+        send_like = SendLike(node="worker", arg={"k": 1})
+        ext_send = _msgpack_default(send_like)
+        assert _ext_code(ext_send) == EXT_CONSTRUCTOR_POS_ARGS
+        assert SendLike in _MSGPACK_ENCODERS
+        assert ormsgpack.packb(_msgpack_default(send_like)) == ormsgpack.packb(ext_send)
+
+        # model_dump must take precedence over dataclass.
+        model_dc = ModelAndDataclass(x=7)
+        ext_model_dc = _msgpack_default(model_dc)
+        assert _ext_code(ext_model_dc) == EXT_PYDANTIC_V2
+        assert ModelAndDataclass in _MSGPACK_ENCODERS
+        assert ormsgpack.packb(_msgpack_default(model_dc)) == ormsgpack.packb(
+            ext_model_dc
+        )
+
+        # namedtuple uses _asdict -> EXT_CONSTRUCTOR_KW_ARGS.
+        pt = NamedPoint(1, 2)
+        ext_pt = _msgpack_default(pt)
+        assert _ext_code(ext_pt) == EXT_CONSTRUCTOR_KW_ARGS
+        assert NamedPoint in _MSGPACK_ENCODERS
+        assert ormsgpack.packb(_msgpack_default(pt)) == ormsgpack.packb(ext_pt)
+
+        # numpy ndarray is cached dynamically once numpy is imported.
+        arr = np.array([1, 2, 3])
+        ext_arr = _msgpack_default(arr)
+        assert _ext_code(ext_arr) == EXT_NUMPY_ARRAY
+        assert np.ndarray in _MSGPACK_ENCODERS
+        assert ormsgpack.packb(_msgpack_default(arr)) == ormsgpack.packb(ext_arr)
+
+        # BaseException subclass encodes to repr string and caches.
+        err = ValueError("boom")
+        assert _msgpack_default(err) == "ValueError('boom')"
+        assert ValueError in _MSGPACK_ENCODERS
+        assert _msgpack_default(err) == "ValueError('boom')"
+    finally:
+        for cls in dynamic_types:
+            _MSGPACK_ENCODERS.pop(cls, None)
+
+
+def test_msgpack_default_instance_descriptor_and_cache_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Instance-only duck methods/properties work without mis-caching, and cache is bounded."""
+
+    @dataclasses.dataclass
+    class PropDataclass:
+        x: int
+        use_model_dump: bool = False
+
+        @property
+        def model_dump(self) -> Any:
+            if self.use_model_dump:
+                return lambda: {"x": self.x}
+            return None
+
+    ext_plain = _msgpack_default(PropDataclass(1, use_model_dump=False))
+    ext_model = _msgpack_default(PropDataclass(2, use_model_dump=True))
+    assert _ext_code(ext_plain) == EXT_CONSTRUCTOR_KW_ARGS
+    assert _ext_code(ext_model) == EXT_PYDANTIC_V2
+    assert PropDataclass not in _MSGPACK_ENCODERS
+
+    ns_with_dump = types.SimpleNamespace(model_dump=lambda: {"ok": True})
+    assert _ext_code(_msgpack_default(ns_with_dump)) == EXT_PYDANTIC_V2
+    with pytest.raises(TypeError, match="not serializable"):
+        _msgpack_default(types.SimpleNamespace(ok=True))
+
+    @dataclasses.dataclass
+    class UncachedAtCap:
+        v: int
+
+    snapshot = dict(_MSGPACK_ENCODERS)
+    try:
+        monkeypatch.setattr(
+            "langgraph.checkpoint.serde.jsonplus._MAX_ENCODER_CACHE_SIZE",
+            len(snapshot),
+        )
+        ext_cap = _msgpack_default(UncachedAtCap(9))
+        assert _ext_code(ext_cap) == EXT_CONSTRUCTOR_KW_ARGS
+        assert len(_MSGPACK_ENCODERS) == len(snapshot)
+        assert UncachedAtCap not in _MSGPACK_ENCODERS
+    finally:
+        _MSGPACK_ENCODERS.clear()
+        _MSGPACK_ENCODERS.update(snapshot)
+        assert _MAX_ENCODER_CACHE_SIZE >= len(snapshot)

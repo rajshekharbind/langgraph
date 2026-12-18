@@ -339,243 +339,370 @@ EXT_NUMPY_ARRAY = 6
 EXT_DELTA_SNAPSHOT = 7
 EXT_TRANSCRIPT_REF = 8
 
+_MsgpackEncoder = Callable[[Any], Any]
+_MAX_ENCODER_CACHE_SIZE = 4096
+
+
+def _enc_delta_snapshot(obj: _DeltaSnapshot) -> ormsgpack.Ext:
+    return ormsgpack.Ext(EXT_DELTA_SNAPSHOT, _msgpack_enc(obj.value))
+
+
+def _enc_transcript_ref(obj: _TranscriptRef) -> ormsgpack.Ext:
+    return ormsgpack.Ext(
+        EXT_TRANSCRIPT_REF, _msgpack_enc([obj.transcript_id, obj.head])
+    )
+
+
+def _enc_transcript_write(obj: _TranscriptWrite) -> ormsgpack.Ext:
+    raise TypeError(_TRANSCRIPT_UNSUPPORTED)
+
+
+def _enc_pydantic_v2(obj: Any) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_PYDANTIC_V2,
+        _msgpack_enc(
+            (cls.__module__, cls.__name__, obj.model_dump(), "model_validate_json"),
+        ),
+    )
+
+
+def _enc_secret(obj: Any) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_SINGLE_ARG,
+        _msgpack_enc((cls.__module__, cls.__name__, obj.get_secret_value())),
+    )
+
+
+def _enc_pydantic_v1(obj: Any) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_PYDANTIC_V1,
+        _msgpack_enc((cls.__module__, cls.__name__, obj.dict())),
+    )
+
+
+def _enc_namedtuple(obj: Any) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_KW_ARGS,
+        _msgpack_enc((cls.__module__, cls.__name__, obj._asdict())),
+    )
+
+
+def _enc_path(obj: pathlib.Path) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_POS_ARGS,
+        _msgpack_enc((cls.__module__, cls.__name__, obj.parts)),
+    )
+
+
+def _enc_pattern(obj: re.Pattern[Any]) -> ormsgpack.Ext:
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_POS_ARGS,
+        _msgpack_enc(("re", "compile", (obj.pattern, obj.flags))),
+    )
+
+
+def _enc_uuid(obj: UUID) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_SINGLE_ARG,
+        _msgpack_enc((cls.__module__, cls.__name__, obj.hex)),
+    )
+
+
+def _enc_str_single_arg(obj: Any) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_SINGLE_ARG,
+        _msgpack_enc((cls.__module__, cls.__name__, str(obj))),
+    )
+
+
+def _enc_collection(obj: Any) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_SINGLE_ARG,
+        _msgpack_enc((cls.__module__, cls.__name__, tuple(obj))),
+    )
+
+
+def _enc_datetime(obj: datetime) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_METHOD_SINGLE_ARG,
+        _msgpack_enc((cls.__module__, cls.__name__, obj.isoformat(), "fromisoformat")),
+    )
+
+
+def _enc_timedelta(obj: timedelta) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_POS_ARGS,
+        _msgpack_enc(
+            (cls.__module__, cls.__name__, (obj.days, obj.seconds, obj.microseconds))
+        ),
+    )
+
+
+def _enc_date(obj: date) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_POS_ARGS,
+        _msgpack_enc((cls.__module__, cls.__name__, (obj.year, obj.month, obj.day))),
+    )
+
+
+def _enc_time(obj: time) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_KW_ARGS,
+        _msgpack_enc(
+            (
+                cls.__module__,
+                cls.__name__,
+                {
+                    "hour": obj.hour,
+                    "minute": obj.minute,
+                    "second": obj.second,
+                    "microsecond": obj.microsecond,
+                    "tzinfo": obj.tzinfo,
+                    "fold": obj.fold,
+                },
+            ),
+        ),
+    )
+
+
+def _enc_timezone(obj: timezone) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_POS_ARGS,
+        _msgpack_enc(
+            (cls.__module__, cls.__name__, obj.__getinitargs__()),  # type: ignore[attr-defined]
+        ),
+    )
+
+
+def _enc_zoneinfo(obj: ZoneInfo) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_SINGLE_ARG,
+        _msgpack_enc((cls.__module__, cls.__name__, obj.key)),
+    )
+
+
+def _enc_enum(obj: Enum) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_SINGLE_ARG,
+        _msgpack_enc((cls.__module__, cls.__name__, obj.value)),
+    )
+
+
+def _enc_send(obj: SendProtocol) -> ormsgpack.Ext:
+    cls = obj.__class__
+    args: tuple[Any, ...] = (obj.node, obj.arg)
+    if (timeout := getattr(obj, "timeout", None)) is not None:
+        args = (obj.node, obj.arg, timeout)
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_POS_ARGS,
+        _msgpack_enc((cls.__module__, cls.__name__, args)),
+    )
+
+
+def _enc_dataclass(obj: Any) -> ormsgpack.Ext:
+    cls = obj.__class__
+    # doesn't use dataclasses.asdict to avoid deepcopy and recursion
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_KW_ARGS,
+        _msgpack_enc(
+            (
+                cls.__module__,
+                cls.__name__,
+                {
+                    field.name: getattr(obj, field.name)
+                    for field in dataclasses.fields(obj)
+                },
+            ),
+        ),
+    )
+
+
+def _enc_item(obj: Item) -> ormsgpack.Ext:
+    cls = obj.__class__
+    return ormsgpack.Ext(
+        EXT_CONSTRUCTOR_KW_ARGS,
+        _msgpack_enc(
+            (
+                cls.__module__,
+                cls.__name__,
+                {k: getattr(obj, k) for k in obj.__slots__},
+            ),
+        ),
+    )
+
+
+def _enc_ndarray(obj: Any) -> ormsgpack.Ext:
+    order = "F" if obj.flags.f_contiguous and not obj.flags.c_contiguous else "C"
+    if obj.flags.c_contiguous:
+        mv = memoryview(obj)
+        try:
+            meta = (obj.dtype.str, obj.shape, order, mv)
+            return ormsgpack.Ext(EXT_NUMPY_ARRAY, _msgpack_enc(meta))
+        finally:
+            mv.release()
+    buf = obj.tobytes(order="A")
+    meta = (obj.dtype.str, obj.shape, order, buf)
+    return ormsgpack.Ext(EXT_NUMPY_ARRAY, _msgpack_enc(meta))
+
+
+def _enc_exception(obj: BaseException) -> str:
+    return repr(obj)
+
+
+_DUCK_TYPE_ENCODERS: tuple[tuple[str, _MsgpackEncoder], ...] = (
+    ("model_dump", _enc_pydantic_v2),
+    ("get_secret_value", _enc_secret),
+    ("dict", _enc_pydantic_v1),
+    ("_asdict", _enc_namedtuple),
+)
+
+_MSGPACK_ENCODERS: dict[type, _MsgpackEncoder] = {
+    _DeltaSnapshot: _enc_delta_snapshot,
+    _TranscriptRef: _enc_transcript_ref,
+    _TranscriptWrite: _enc_transcript_write,
+    pathlib.Path: _enc_path,
+    pathlib.PosixPath: _enc_path,
+    pathlib.WindowsPath: _enc_path,
+    re.Pattern: _enc_pattern,
+    UUID: _enc_uuid,
+    decimal.Decimal: _enc_str_single_arg,
+    set: _enc_collection,
+    frozenset: _enc_collection,
+    deque: _enc_collection,
+    IPv4Address: _enc_str_single_arg,
+    IPv4Interface: _enc_str_single_arg,
+    IPv4Network: _enc_str_single_arg,
+    IPv6Address: _enc_str_single_arg,
+    IPv6Interface: _enc_str_single_arg,
+    IPv6Network: _enc_str_single_arg,
+    datetime: _enc_datetime,
+    timedelta: _enc_timedelta,
+    date: _enc_date,
+    time: _enc_time,
+    timezone: _enc_timezone,
+    ZoneInfo: _enc_zoneinfo,
+    Item: _enc_item,
+}
+
+
+def _make_dataclass_encoder(cls: type) -> _MsgpackEncoder:
+    field_names = tuple(f.name for f in dataclasses.fields(cls))
+
+    def _encode_dataclass(
+        obj: Any, *, _names: tuple[str, ...] = field_names
+    ) -> ormsgpack.Ext:
+        obj_cls = obj.__class__
+        return ormsgpack.Ext(
+            EXT_CONSTRUCTOR_KW_ARGS,
+            _msgpack_enc(
+                (
+                    obj_cls.__module__,
+                    obj_cls.__name__,
+                    {name: getattr(obj, name) for name in _names},
+                ),
+            ),
+        )
+
+    return _encode_dataclass
+
+
+def _encode_uncached(obj: Any, cls: type) -> str | ormsgpack.Ext:
+    is_type_obj = isclass(obj)
+    encoder: _MsgpackEncoder | None = None
+    cacheable = not is_type_obj
+
+    if isinstance(obj, _DeltaSnapshot):
+        encoder = _enc_delta_snapshot
+    elif isinstance(obj, _TranscriptRef):
+        encoder = _enc_transcript_ref
+    elif isinstance(obj, _TranscriptWrite):
+        encoder = _enc_transcript_write
+    else:
+        for attr, duck_encoder in _DUCK_TYPE_ENCODERS:
+            cls_attr = getattr(cls, attr, None)
+            if cls_attr is not None:
+                if callable(cls_attr):
+                    encoder = duck_encoder
+                    break
+                # Non-callable descriptor (e.g. @property) may yield a callable per
+                # instance; evaluate on `obj` without caching on `cls`.
+                cacheable = False
+            if callable(getattr(obj, attr, None)):
+                return duck_encoder(obj)
+
+        if encoder is None:
+            if isinstance(obj, pathlib.Path):
+                encoder = _enc_path
+            elif isinstance(obj, re.Pattern):
+                encoder = _enc_pattern
+            elif isinstance(obj, UUID):
+                encoder = _enc_uuid
+            elif isinstance(obj, decimal.Decimal):
+                encoder = _enc_str_single_arg
+            elif isinstance(obj, (set, frozenset, deque)):
+                encoder = _enc_collection
+            elif isinstance(obj, (IPv4Address, IPv4Interface, IPv4Network)):
+                encoder = _enc_str_single_arg
+            elif isinstance(obj, (IPv6Address, IPv6Interface, IPv6Network)):
+                encoder = _enc_str_single_arg
+            elif isinstance(obj, datetime):
+                encoder = _enc_datetime
+            elif isinstance(obj, timedelta):
+                encoder = _enc_timedelta
+            elif isinstance(obj, date):
+                encoder = _enc_date
+            elif isinstance(obj, time):
+                encoder = _enc_time
+            elif isinstance(obj, timezone):
+                encoder = _enc_timezone
+            elif isinstance(obj, ZoneInfo):
+                encoder = _enc_zoneinfo
+            elif isinstance(obj, Enum):
+                encoder = _enc_enum
+            elif isinstance(obj, SendProtocol):
+                encoder = _enc_send
+            elif dataclasses.is_dataclass(obj):
+                if is_type_obj:
+                    return _enc_dataclass(obj)
+                encoder = _make_dataclass_encoder(cls)
+            elif isinstance(obj, Item):
+                encoder = _enc_item
+            elif (np_mod := sys.modules.get("numpy")) is not None and isinstance(
+                obj, np_mod.ndarray
+            ):
+                encoder = _enc_ndarray
+            elif isinstance(obj, BaseException):
+                encoder = _enc_exception
+            else:
+                raise TypeError(
+                    f"Object of type {obj.__class__.__name__} is not serializable"
+                )
+
+    if cacheable and len(_MSGPACK_ENCODERS) < _MAX_ENCODER_CACHE_SIZE:
+        _MSGPACK_ENCODERS[cls] = encoder
+    return encoder(obj)
+
 
 def _msgpack_default(obj: Any) -> str | ormsgpack.Ext:
-    if isinstance(obj, _DeltaSnapshot):
-        return ormsgpack.Ext(EXT_DELTA_SNAPSHOT, _msgpack_enc(obj.value))
-    elif isinstance(obj, _TranscriptRef):
-        return ormsgpack.Ext(
-            EXT_TRANSCRIPT_REF, _msgpack_enc([obj.transcript_id, obj.head])
-        )
-    elif isinstance(obj, _TranscriptWrite):
-        raise TypeError(_TRANSCRIPT_UNSUPPORTED)
-    elif hasattr(obj, "model_dump") and callable(obj.model_dump):  # pydantic v2
-        return ormsgpack.Ext(
-            EXT_PYDANTIC_V2,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    obj.model_dump(),
-                    "model_validate_json",
-                ),
-            ),
-        )
-    elif hasattr(obj, "get_secret_value") and callable(obj.get_secret_value):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_SINGLE_ARG,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    obj.get_secret_value(),
-                ),
-            ),
-        )
-    elif hasattr(obj, "dict") and callable(obj.dict):  # pydantic v1
-        return ormsgpack.Ext(
-            EXT_PYDANTIC_V1,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    obj.dict(),
-                ),
-            ),
-        )
-    elif hasattr(obj, "_asdict") and callable(obj._asdict):  # namedtuple
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_KW_ARGS,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    obj._asdict(),
-                ),
-            ),
-        )
-    elif isinstance(obj, pathlib.Path):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_POS_ARGS,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, obj.parts),
-            ),
-        )
-    elif isinstance(obj, re.Pattern):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_POS_ARGS,
-            _msgpack_enc(
-                ("re", "compile", (obj.pattern, obj.flags)),
-            ),
-        )
-    elif isinstance(obj, UUID):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_SINGLE_ARG,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, obj.hex),
-            ),
-        )
-    elif isinstance(obj, decimal.Decimal):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_SINGLE_ARG,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, str(obj)),
-            ),
-        )
-    elif isinstance(obj, (set, frozenset, deque)):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_SINGLE_ARG,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, tuple(obj)),
-            ),
-        )
-    elif isinstance(obj, (IPv4Address, IPv4Interface, IPv4Network)):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_SINGLE_ARG,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, str(obj)),
-            ),
-        )
-    elif isinstance(obj, (IPv6Address, IPv6Interface, IPv6Network)):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_SINGLE_ARG,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, str(obj)),
-            ),
-        )
-    elif isinstance(obj, datetime):
-        return ormsgpack.Ext(
-            EXT_METHOD_SINGLE_ARG,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    obj.isoformat(),
-                    "fromisoformat",
-                ),
-            ),
-        )
-    elif isinstance(obj, timedelta):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_POS_ARGS,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    (obj.days, obj.seconds, obj.microseconds),
-                ),
-            ),
-        )
-    elif isinstance(obj, date):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_POS_ARGS,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    (obj.year, obj.month, obj.day),
-                ),
-            ),
-        )
-    elif isinstance(obj, time):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_KW_ARGS,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    {
-                        "hour": obj.hour,
-                        "minute": obj.minute,
-                        "second": obj.second,
-                        "microsecond": obj.microsecond,
-                        "tzinfo": obj.tzinfo,
-                        "fold": obj.fold,
-                    },
-                ),
-            ),
-        )
-    elif isinstance(obj, timezone):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_POS_ARGS,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    obj.__getinitargs__(),  # type: ignore[attr-defined]
-                ),
-            ),
-        )
-    elif isinstance(obj, ZoneInfo):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_SINGLE_ARG,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, obj.key),
-            ),
-        )
-    elif isinstance(obj, Enum):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_SINGLE_ARG,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, obj.value),
-            ),
-        )
-    elif isinstance(obj, SendProtocol):
-        args: tuple[Any, ...] = (obj.node, obj.arg)
-        if (timeout := getattr(obj, "timeout", None)) is not None:
-            args = (obj.node, obj.arg, timeout)
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_POS_ARGS,
-            _msgpack_enc(
-                (obj.__class__.__module__, obj.__class__.__name__, args),
-            ),
-        )
-    elif dataclasses.is_dataclass(obj):
-        # doesn't use dataclasses.asdict to avoid deepcopy and recursion
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_KW_ARGS,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    {
-                        field.name: getattr(obj, field.name)
-                        for field in dataclasses.fields(obj)
-                    },
-                ),
-            ),
-        )
-    elif isinstance(obj, Item):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_KW_ARGS,
-            _msgpack_enc(
-                (
-                    obj.__class__.__module__,
-                    obj.__class__.__name__,
-                    {k: getattr(obj, k) for k in obj.__slots__},
-                ),
-            ),
-        )
-    elif (np_mod := sys.modules.get("numpy")) is not None and isinstance(
-        obj, np_mod.ndarray
-    ):
-        order = "F" if obj.flags.f_contiguous and not obj.flags.c_contiguous else "C"
-        if obj.flags.c_contiguous:
-            mv = memoryview(obj)
-            try:
-                meta = (obj.dtype.str, obj.shape, order, mv)
-                return ormsgpack.Ext(EXT_NUMPY_ARRAY, _msgpack_enc(meta))
-            finally:
-                mv.release()
-        else:
-            buf = obj.tobytes(order="A")
-            meta = (obj.dtype.str, obj.shape, order, buf)
-            return ormsgpack.Ext(EXT_NUMPY_ARRAY, _msgpack_enc(meta))
-
-    elif isinstance(obj, BaseException):
-        return repr(obj)
-    else:
-        raise TypeError(f"Object of type {obj.__class__.__name__} is not serializable")
+    encoder = _MSGPACK_ENCODERS.get(type(obj))
+    if encoder is not None:
+        return encoder(obj)
+    return _encode_uncached(obj, type(obj))
 
 
 def _send_from_args(args: Sequence[Any]) -> Any:
