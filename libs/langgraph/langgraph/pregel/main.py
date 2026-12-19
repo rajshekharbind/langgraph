@@ -48,6 +48,7 @@ from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
+    CheckpointMetadata,
     CheckpointTuple,
 )
 from langgraph.store.base import BaseStore
@@ -1904,17 +1905,7 @@ class Pregel(
                         saved.config, {CONFIG_KEY_CHECKPOINT_ID: None}
                     ),
                     next_checkpoint,
-                    {
-                        "source": "fork",
-                        "step": step + 1,
-                        "parents": saved.metadata.get("parents", {}),
-                        # The copy has the same values and the same parent.
-                        **{
-                            k: v
-                            for k, v in saved.metadata.items()
-                            if k == "counters_since_delta_snapshot"
-                        },
-                    },
+                    _fork_checkpoint_metadata(step, saved.metadata),
                     {},
                 )
 
@@ -2409,17 +2400,7 @@ class Pregel(
                         saved.config, {CONFIG_KEY_CHECKPOINT_ID: None}
                     ),
                     next_checkpoint,
-                    {
-                        "source": "fork",
-                        "step": step + 1,
-                        "parents": saved.metadata.get("parents", {}),
-                        # The copy has the same values and the same parent.
-                        **{
-                            k: v
-                            for k, v in saved.metadata.items()
-                            if k == "counters_since_delta_snapshot"
-                        },
-                    },
+                    _fork_checkpoint_metadata(step, saved.metadata),
                     {},
                 )
 
@@ -4554,6 +4535,23 @@ def _coerce_checkpoint_values(
         and (expected_keys is None or expected_keys <= values.keys())
     ):
         ckpt["values"] = mapper(values)
+
+
+def _fork_checkpoint_metadata(
+    step: int, saved_metadata: CheckpointMetadata
+) -> CheckpointMetadata:
+    """Build metadata for a forked (`__copy__`) checkpoint."""
+    metadata: CheckpointMetadata = {
+        "source": "fork",
+        "step": step + 1,
+        "parents": saved_metadata.get("parents", {}),
+    }
+    # The copy has the same values and the same parent.
+    if "counters_since_delta_snapshot" in saved_metadata:
+        metadata["counters_since_delta_snapshot"] = saved_metadata[
+            "counters_since_delta_snapshot"
+        ]
+    return metadata
 
 
 def _streams_only_its_graph(handler: object) -> bool:
